@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+build*/
+logs/
+yolov8n.pt

@@ -105,6 +105,10 @@ volatile unsigned long turnStopAt     = 0;      // 定时转向的停止时刻(0
                                                 // /left?ms=600 收到就转 600ms 自己停,
                                                 // 时长由固件计时, 不受 WiFi/HTTP 延迟影响
                                                 // (上位机计时实测误差 ±300ms = ±20°)
+volatile bool          fwdActive      = false;  // 当前是否在前进(前向超声刹车只对前进生效)
+volatile float         usBrakeCm      = 8.0f;   // 前向超声刹车(cm): 前进中障碍进到这个距离内立刻停
+                                                // 0=关; 在线改 /brake?cm=25
+                                                // 8cm 是给 15cm 窄通道留余量(通道过不去时两侧各只剩 ~7cm)
 
 void initMotors()
 {
@@ -127,12 +131,12 @@ void initMotors()
 }
 
 // ====================== 底盘/云台控制 ======================
-void carStop()     { digitalWrite(AIN1_LEFT,LOW);digitalWrite(AIN2_LEFT,LOW);ledcWrite(PWM_CH_LEFT,0);digitalWrite(BIN1_RIGHT,LOW);digitalWrite(BIN2_RIGHT,LOW);ledcWrite(PWM_CH_RIGHT,0); carMoving = false;}
-void carForward()  { int sl=slowMode?SPEED_SLOW_LEFT:SPEED_LEFT, sr=slowMode?SPEED_SLOW_RIGHT:SPEED_RIGHT; digitalWrite(AIN1_LEFT,HIGH);digitalWrite(AIN2_LEFT,LOW);ledcWrite(PWM_CH_LEFT,sl);digitalWrite(BIN1_RIGHT,LOW);digitalWrite(BIN2_RIGHT,HIGH);ledcWrite(PWM_CH_RIGHT,sr);}
-void carBackward() { int sl=slowMode?SPEED_SLOW_BACK_LEFT:SPEED_BACK_LEFT, sr=slowMode?SPEED_SLOW_BACK_RIGHT:SPEED_BACK_RIGHT; digitalWrite(AIN1_LEFT,LOW);digitalWrite(AIN2_LEFT,HIGH);ledcWrite(PWM_CH_LEFT,sl);digitalWrite(BIN1_RIGHT,HIGH);digitalWrite(BIN2_RIGHT,LOW);ledcWrite(PWM_CH_RIGHT,sr);}
+void carStop()     { digitalWrite(AIN1_LEFT,LOW);digitalWrite(AIN2_LEFT,LOW);ledcWrite(PWM_CH_LEFT,0);digitalWrite(BIN1_RIGHT,LOW);digitalWrite(BIN2_RIGHT,LOW);ledcWrite(PWM_CH_RIGHT,0); carMoving = false; fwdActive = false;}
+void carForward()  { int sl=slowMode?SPEED_SLOW_LEFT:SPEED_LEFT, sr=slowMode?SPEED_SLOW_RIGHT:SPEED_RIGHT; digitalWrite(AIN1_LEFT,HIGH);digitalWrite(AIN2_LEFT,LOW);ledcWrite(PWM_CH_LEFT,sl);digitalWrite(BIN1_RIGHT,LOW);digitalWrite(BIN2_RIGHT,HIGH);ledcWrite(PWM_CH_RIGHT,sr); fwdActive = true;}
+void carBackward() { int sl=slowMode?SPEED_SLOW_BACK_LEFT:SPEED_BACK_LEFT, sr=slowMode?SPEED_SLOW_BACK_RIGHT:SPEED_BACK_RIGHT; digitalWrite(AIN1_LEFT,LOW);digitalWrite(AIN2_LEFT,HIGH);ledcWrite(PWM_CH_LEFT,sl);digitalWrite(BIN1_RIGHT,HIGH);digitalWrite(BIN2_RIGHT,LOW);ledcWrite(PWM_CH_RIGHT,sr); fwdActive = false;}
 // 原地自转: 两轮反向, 绕车心转, 车心不位移(左转=左轮后退+右轮前进)
-void carLeft()     { digitalWrite(AIN1_LEFT,LOW);digitalWrite(AIN2_LEFT,HIGH);ledcWrite(PWM_CH_LEFT,TURN_LEFT_BACK);digitalWrite(BIN1_RIGHT,LOW);digitalWrite(BIN2_RIGHT,HIGH);ledcWrite(PWM_CH_RIGHT,TURN_RIGHT_FWD);}
-void carRight()    { digitalWrite(AIN1_LEFT,HIGH);digitalWrite(AIN2_LEFT,LOW);ledcWrite(PWM_CH_LEFT,TURN_LEFT_FWD);digitalWrite(BIN1_RIGHT,HIGH);digitalWrite(BIN2_RIGHT,LOW);ledcWrite(PWM_CH_RIGHT,TURN_RIGHT_BACK);}
+void carLeft()     { digitalWrite(AIN1_LEFT,LOW);digitalWrite(AIN2_LEFT,HIGH);ledcWrite(PWM_CH_LEFT,TURN_LEFT_BACK);digitalWrite(BIN1_RIGHT,LOW);digitalWrite(BIN2_RIGHT,HIGH);ledcWrite(PWM_CH_RIGHT,TURN_RIGHT_FWD); fwdActive = false;}
+void carRight()    { digitalWrite(AIN1_LEFT,HIGH);digitalWrite(AIN2_LEFT,LOW);ledcWrite(PWM_CH_LEFT,TURN_LEFT_FWD);digitalWrite(BIN1_RIGHT,HIGH);digitalWrite(BIN2_RIGHT,LOW);ledcWrite(PWM_CH_RIGHT,TURN_RIGHT_BACK); fwdActive = false;}
 // 差速弧线: s=-100..100 (负=左弧, 正=右弧), 两轮同时转, 车走弧线而不是原地打转
 void carArc(int s) {
     // 左右电机特性不同(右轮需 +5 补偿)，弧线必须在各自基准上做比例增减，不能用同一基准
@@ -150,6 +154,7 @@ void carArc(int s) {
     if (r < 0) r = 0; if (r > 255) r = 255;
     digitalWrite(AIN1_LEFT, HIGH); digitalWrite(AIN2_LEFT, LOW);  ledcWrite(PWM_CH_LEFT, l);
     digitalWrite(BIN1_RIGHT, LOW); digitalWrite(BIN2_RIGHT, HIGH); ledcWrite(PWM_CH_RIGHT, r);
+    fwdActive = false;      // 弧线不算"正向直行", 别让前向刹车切断它
 }
 void ytUp()        { digitalWrite(AIN1_YT,LOW);digitalWrite(AIN2_YT,HIGH);ledcWrite(PWM_CH_YT,SPEED_YT);}
 void ytDown()      { digitalWrite(AIN1_YT,HIGH);digitalWrite(AIN2_YT,LOW);ledcWrite(PWM_CH_YT,SPEED_YT);}
@@ -200,12 +205,8 @@ bool initCamera()
     config.ledc_channel   = LEDC_CHANNEL_1;
     config.xclk_freq_hz   = 24000000;        // OV2640官方最高外部时钟,采集更快
     config.pixel_format   = PIXFORMAT_JPEG;
-    config.frame_size     = FRAMESIZE_SVGA;    // 800x600(用户 2026-12-22 定: 提高照片分辨率):
-                                               // VGA 640x480 里 1.5m 外的桶装水只有 30px 宽, 云端
-                                               // 缩到 640 后糊成一片 -> 漏检。上位机收到后自动缩回
-                                               // 640 做本地逻辑(YOLO/模板/通道线), 高清原图只给云端
-                                               // 切块放大用。想更强可改 FRAMESIZE_XGA(1024x768),
-                                               // 但要看板子 PSRAM 够不够(初始化失败就退回 SVGA)。
+    config.frame_size     = FRAMESIZE_VGA;     // 640x480: 上位机按 640x480 送 YOLO 和云端,
+                                               // QVGA(320x240) 放大后椅子只有 10~25px, 认不出
     config.jpeg_quality   = 12;               // 越小画质越好(ESP32 是 0~63): 20 太糊, 12 兼顾清晰和码率
     config.fb_count       = 3;                // 2→3三缓冲: 采集与网络完全解耦,传感器全速跑
     config.fb_location    = CAMERA_FB_IN_PSRAM;
@@ -221,6 +222,9 @@ bool initCamera()
 
 // ====================== FreeRTOS: 视频流任务跑Core0 (完全独立,不阻塞Core1) ======================
 static WiFiServer streamServer(81);
+// 帧间隔(ms): 高清 VGA 时 100(10fps, 单天线软AP的稳定上限);
+// 流畅 QVGA 时 50(20fps, 单帧只 1/3 大小, 链路有空隙重传)
+static volatile int frameGapMs = 100;
 
 void streamTask(void *pv)
 {
@@ -263,7 +267,7 @@ void streamTask(void *pv)
             //    降到10fps后链路有空隙重传, 帧率更稳, 感知延迟反而更低
             static uint32_t lastFrameTick = 0;
             unsigned long elapsed = millis() - lastFrameTick;
-            if (elapsed < 100) vTaskDelay(pdMS_TO_TICKS(100 - elapsed));
+            if (elapsed < (unsigned long)frameGapMs) vTaskDelay(pdMS_TO_TICKS((unsigned long)frameGapMs - elapsed));
             lastFrameTick = millis();
 
             // ① 测采集耗时
@@ -414,20 +418,34 @@ void startNetwork()
 // ====================== 控制路由 (80端口,跑在Core1,永远秒响应) ======================
 // 读 /left?ms=600 或 /right?ms=600 的 ms 参数: 有就由固件定时停车,
 // 没有(ms=0)就维持原来的行为 —— 一直转到收到 /stop
+// 前进/后退同样支持: /forward?ms=1200 走 1.2 秒自己停(上位机计时会被 HTTP 延迟带偏)
 void armTurnTimer() {
     int ms = server.arg("ms").toInt();
     turnStopAt = (ms > 0) ? (millis() + (unsigned long)ms) : 0;
 }
-void handleForward()  { carForward(); lastMoveMs = millis(); carMoving = true; server.send(200,"text/plain","OK"); }
-void handleBackward() { carBackward(); lastMoveMs = millis(); carMoving = true; server.send(200,"text/plain","OK"); }
+void handleForward()  {
+    // 前向超声刹车: 已经贴住障碍就拒绝前进, 并回 BLOCKED 让上位机知道
+    if (usEnabled && usBrakeCm > 0 && usDist > 0 && usDist < usBrakeCm) {
+        carStop();
+        Serial.printf("[US] 前方 %.1fcm < %.0fcm -> 拒绝前进\n", usDist, usBrakeCm);
+        server.send(200, "text/plain", "BLOCKED");
+        return;
+    }
+    carForward(); lastMoveMs = millis(); carMoving = true; armTurnTimer(); server.send(200,"text/plain","OK");
+}
+void handleBackward() { carBackward(); lastMoveMs = millis(); carMoving = true; armTurnTimer(); server.send(200,"text/plain","OK"); }
 void handleLeft()     { carLeft();     lastMoveMs = millis(); carMoving = true; armTurnTimer(); server.send(200,"text/plain","OK"); }
 void handleRight()    { carRight();    lastMoveMs = millis(); carMoving = true; armTurnTimer(); server.send(200,"text/plain","OK"); }
 void handleStop()     { turnStopAt = 0; carStop(); ytStop(); server.send(200,"text/plain","OK"); }
 void handleYtUp()     { ytUp();        server.send(200,"text/plain","OK"); }
 void handleYtDown()   { ytDown();      server.send(200,"text/plain","OK"); }
 void handleYtStop()   { ytStop();      server.send(200,"text/plain","OK"); }
+  // us_on: 超声是否在采样。dist=-1 有两种含义, 靠这个字段区分:
+  //   us_on=0 -> 没开启(遥控模式), dist 是旧值/初始值, 不代表没回波
+  //   us_on=1 -> 在采样, dist=-1 才是真的连续超时(前方无回波)
 void handleStatus()   { server.send(200, "application/json",
-    String("{\"dist\":") + String(usDist, 1) + "}"); }
+    String("{\"dist\":") + String(usDist, 1)
+    + ",\"us_on\":" + (usEnabled ? "1" : "0") + "}"); }
 
 void setup()
 {    Serial.begin(115200);
@@ -475,8 +493,45 @@ void setup()
         if (slowMode) { carStop(); }   // 停一下让新 PWM 立即生效, 避免旧值继续跑
         server.send(200, "text/plain", String(SPEED_SLOW_LEFT) + "/" + String(SPEED_SLOW_RIGHT));
     });
+    // 清晰度切换(免重烧): /res?fs=qvga 320x240 | /res?fs=vga 640x480(默认)
+    //                     /res?fs=svga 800x600 | /res?fs=xga 1024x768
+    // 用户 2026-12-22: 640x480 里 1.5m 外的桶装水只有 30px 宽, 云端识别不了, 要能拍更高分辨率。
+    // 这里给成"运行时切换"而不是把启动默认值改大: SVGA/XGA 吃 PSRAM, 万一初始化/取帧失败,
+    // 一句 /res?fs=vga 就能退回来, 不用重新烧录。
+    // 上位机(seek_person.py)收到任何分辨率都会先等比缩到 640 再走本地逻辑(YOLO/模板/通道线),
+    // 标定不会漂; 高清原图只用来给云端做切块放大。
+    server.on("/res", HTTP_GET, [](){
+        String fs = server.arg("fs");
+        sensor_t *s = esp_camera_sensor_get();
+        if (!s) { server.send(500, "text/plain", "no sensor"); return; }
+        framesize_t want;
+        if      (fs == "qvga") want = FRAMESIZE_QVGA;    // 320x240
+        else if (fs == "svga") want = FRAMESIZE_SVGA;    // 800x600
+        else if (fs == "xga")  want = FRAMESIZE_XGA;     // 1024x768
+        else                   want = FRAMESIZE_VGA;     // 640x480(默认)
+        if (s->set_framesize(s, want) != 0) {
+            server.send(500, "text/plain", "set_framesize fail");
+            return;
+        }
+        // 丢掉 5 帧旧尺寸的残帧, 否则切换后的头几帧仍是旧尺寸(浏览器会花屏)
+        for (int i = 0; i < 5; i++) { camera_fb_t *f = esp_camera_fb_get(); if (f) esp_camera_fb_return(f); }
+        frameGapMs = (want == FRAMESIZE_QVGA) ? 50 : 100;
+        // 回报实际尺寸: 有些板子 PSRAM 不够, set_framesize 返回 0 但实际没切成
+        camera_fb_t *chk = esp_camera_fb_get();
+        if (chk) {
+            Serial.printf("[CAM] 切到 %s, 实际 %ux%u, 帧间隔 %dms\n",
+                          fs.c_str(), chk->width, chk->height, frameGapMs);
+            esp_camera_fb_return(chk);
+        }
+        server.send(200, "text/plain", fs);
+    });
     // 寻人模式: 看门狗(ms, 0=关) 与前向超声拦截距离(cm, 默认8)
     server.on("/watchdog",HTTP_GET, [](){ watchdogMs = (uint16_t)server.arg("ms").toInt(); server.send(200, "text/plain", String(watchdogMs)); });
+    // 前向超声刹车距离(在线改, 免重烧): /brake?cm=25  (0=关; 默认 8cm)
+    server.on("/brake",   HTTP_GET, [](){
+        if (server.hasArg("cm")) { float v = server.arg("cm").toFloat(); if (v >= 0 && v <= 100) usBrakeCm = v; }
+        server.send(200, "text/plain", String(usBrakeCm, 1));
+    });
     // 在线改 WiFi(免重烧): /wifi?ssid=Xiaomi_EB45&pass=jh12345678
     // 保存到 NVS 后自动重连；连不上会再回落 AP，所以不会把自己关在门外
     server.on("/wifi", HTTP_GET, [](){
@@ -555,6 +610,12 @@ void loop()
         carStop();
         turnStopAt = 0;
         Serial.println("[TURN] 定时到位 -> 停车");
+    }
+    // 前向超声刹车: 前进途中障碍进到 usBrakeCm 以内立刻停(上位机忙/断连时也有效)
+    if (usEnabled && fwdActive && usBrakeCm > 0 && usDist > 0 && usDist < usBrakeCm) {
+        carStop();
+        turnStopAt = 0;
+        Serial.printf("[US] 前方 %.1fcm < %.0fcm -> 前进拦截\n", usDist, usBrakeCm);
     }
     // 看门狗: 上位机崩溃/断连时电机不会一直转
     if (watchdogMs && carMoving && millis() - lastMoveMs > watchdogMs) {

@@ -1,0 +1,241 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>小车 · 2D 栅格地图 / 规划</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #0d1117; color: #c9d1d9; overflow: hidden;
+    font-family: "Cascadia Mono", Consolas, "Microsoft YaHei", monospace; font-size: 13px;
+  }
+  #app { display: flex; height: 100vh; }
+  #left { flex: 1; display: flex; align-items: center; justify-content: center; background: #0a0e14; }
+  canvas { background: #05080c; border-radius: 4px; }
+  #right { width: 300px; border-left: 1px solid #21262d; padding: 10px; overflow-y: auto; }
+  h1 { font-size: 13px; margin: 0 0 10px; color: #58a6ff; font-weight: 600; }
+  .card { background: #0f141b; border: 1px solid #21262d; border-radius: 6px; padding: 8px; margin-bottom: 8px; }
+  .card h2 { font-size: 11px; margin: 0 0 6px; color: #8b949e; font-weight: 500; }
+  .kv { display: flex; justify-content: space-between; padding: 2px 0; }
+  .kv b { color: #e6edf3; font-weight: 500; }
+  .lg { display: flex; align-items: center; gap: 6px; padding: 3px 0; font-size: 12px; }
+  .sw { width: 12px; height: 12px; border-radius: 2px; display: inline-block; }
+  #objs { max-height: 200px; overflow-y: auto; }
+  #objs div { font-size: 11px; color: #8b949e; padding: 1px 0; }
+  .hint { color: #6e7681; font-size: 11px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="left"><canvas id="map" width="880" height="880"></canvas></div>
+  <div id="right">
+    <h1>2D 栅格地图 / 路径规划</h1>
+
+    <div class="card">
+      <h2>状态</h2>
+      <div class="kv"><span>小车位置</span><b id="v-car">-</b></div>
+      <div class="kv"><span>朝向</span><b id="v-th">-</b></div>
+      <div class="kv"><span>目标</span><b id="v-tgt">搜索中</b></div>
+      <div class="kv"><span>路径点</span><b id="v-path">-</b></div>
+      <div class="kv"><span>超声</span><b id="v-us">-</b></div>
+      <div class="kv"><span>指令</span><b id="v-cmd">-</b></div>
+    </div>
+
+    <div class="card">
+      <h2>标定</h2>
+      <div class="kv"><span>相机高度</span><b id="v-camh">-</b></div>
+      <div class="kv"><span>俯角</span><b id="v-alpha">-</b></div>
+    </div>
+
+    <div class="card">
+      <h2>检出物体</h2>
+      <div id="objs"><div>暂无</div></div>
+    </div>
+
+    <div class="card">
+      <h2>图例</h2>
+      <div class="lg"><i class="sw" style="background:#1f6feb"></i>可通行(相机看见的空地)</div>
+      <div class="lg"><i class="sw" style="background:#d29922"></i>障碍(检出物体/超声)</div>
+      <div class="lg"><i class="sw" style="background:#f85149"></i>人类目标</div>
+      <div class="lg"><i class="sw" style="background:#3fb950"></i>规划路径</div>
+      <div class="lg"><i class="sw" style="background:#ffffff"></i>小车</div>
+    </div>
+
+    <div class="card">
+      <h2>画面</h2>
+      <img id="cam" style="display:none;width:100%;border-radius:4px" alt="">
+      <button id="btn-cam">显示摄像头</button>
+      <div class="hint">栅格 5cm/格，视野 ±300cm</div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const cv = $("map"), ctx = cv.getContext("2d");
+const CAR = "http://192.168.4.1";
+
+// 栅格颜色: 0未知 1障碍 2可通行 3路径 4人
+const PAL = [
+  [10, 14, 20],      // 未知 - 深底
+  [210, 153, 34],    // 障碍 - 黄
+  [31, 111, 235],    // 可通行 - 蓝
+  [63, 185, 80],     // 路径 - 绿
+  [248, 81, 73],     // 人 - 红
+];
+
+let last = null;
+let off = document.createElement("canvas");
+let octx = off.getContext("2d");
+
+function b64ToBytes(s) {
+  const bin = atob(s);
+  const u = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i);
+  return u;
+}
+
+function drawGrid(st) {
+  const n = st.n;
+  if (off.width !== n) { off.width = n; off.height = n; }
+  const img = octx.createImageData(n, n);
+  const d = img.data;
+  const g = b64ToBytes(st.grid);
+  for (let i = 0; i < n * n; i++) {
+    const c = PAL[g[i]] || PAL[0];
+    const p = i * 4;
+    d[p] = c[0]; d[p + 1] = c[1]; d[p + 2] = c[2];
+    d[p + 3] = g[i] === 0 ? 22 : 210;      // 未知区域留很淡的底
+  }
+  octx.putImageData(img, 0, 0);
+  ctx.imageSmoothingEnabled = false;
+  ctx.drawImage(off, 0, 0, cv.width, cv.height);
+}
+
+// 世界(cm) -> 画布(px)
+function w2p(st, x, y) {
+  const half = st.half;
+  return [
+    (x + half) / (2 * half) * cv.width,
+    cv.height - (y + half) / (2 * half) * cv.height,
+  ];
+}
+
+function drawFrame(st) {
+  ctx.fillStyle = "#05080c";
+  ctx.fillRect(0, 0, cv.width, cv.height);
+
+  // 10cm 网格线
+  ctx.strokeStyle = "rgba(48,54,61,.55)";
+  ctx.lineWidth = 1;
+  const half = st.half;
+  for (let g = -half; g <= half; g += 50) {
+    const [x0] = w2p(st, g, 0);
+    const [, y0] = w2p(st, 0, g);
+    ctx.beginPath(); ctx.moveTo(x0, 0); ctx.lineTo(x0, cv.height); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, y0); ctx.lineTo(cv.width, y0); ctx.stroke();
+  }
+
+  drawGrid(st);
+
+  // 路径
+  if (st.path && st.path.length > 1) {
+    ctx.strokeStyle = "rgba(63,185,80,.9)";
+    ctx.lineWidth = 2.5;
+    ctx.beginPath();
+    st.path.forEach((p, i) => {
+      const [x, y] = w2p(st, p[0], p[1]);
+      i ? ctx.lineTo(x, y) : ctx.moveTo(x, y);
+    });
+    ctx.stroke();
+    for (const p of st.path) {
+      const [x, y] = w2p(st, p[0], p[1]);
+      ctx.fillStyle = "#3fb950";
+      ctx.beginPath(); ctx.arc(x, y, 2.5, 0, 7); ctx.fill();
+    }
+  }
+
+  // 检出物体框
+  if (st.objs) {
+    for (const o of st.objs) {
+      const [x, y] = w2p(st, o.x, o.y);
+      const r = Math.max(4, (o.w_cm / 2) / (2 * half) * cv.width);
+      ctx.strokeStyle = o.cls === "person" ? "rgba(248,81,73,.85)" : "rgba(210,153,34,.75)";
+      ctx.lineWidth = 1.5;
+      ctx.beginPath(); ctx.arc(x, y, r, 0, 7); ctx.stroke();
+    }
+  }
+
+  // 人
+  if (st.target) {
+    const [x, y] = w2p(st, st.target[0], st.target[1]);
+    ctx.strokeStyle = "#f85149"; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(x, y, 12, 0, 7); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x - 16, y); ctx.lineTo(x + 16, y); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(x, y - 16); ctx.lineTo(x, y + 16); ctx.stroke();
+  }
+
+  // 小车
+  const [cx, cy] = w2p(st, st.car[0], st.car[1]);
+  const th = -st.car[2] * Math.PI / 180;
+  ctx.save();
+  ctx.translate(cx, cy);
+  ctx.rotate(th);
+  ctx.fillStyle = "#fff";
+  ctx.beginPath();
+  ctx.moveTo(13, 0); ctx.lineTo(-8, 8); ctx.lineTo(-4, 0); ctx.lineTo(-8, -8);
+  ctx.closePath(); ctx.fill();
+  // 视场扇形(116° 的一半用 84° 更接近实际输出)
+  ctx.fillStyle = "rgba(88,166,255,.10)";
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.arc(0, 0, 150, -42 * Math.PI / 180, 42 * Math.PI / 180);
+  ctx.closePath(); ctx.fill();
+  ctx.restore();
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/state?_=" + Date.now(), { cache: "no-store" });
+    const st = await r.json();
+    last = st;
+    drawFrame(st);
+    $("v-car").textContent = `${st.car[0].toFixed(0)}, ${st.car[1].toFixed(0)} cm`;
+    $("v-th").textContent = st.car[2].toFixed(0) + "°";
+    $("v-tgt").textContent = st.target ? `${st.target[0].toFixed(0)}, ${st.target[1].toFixed(0)}` : "搜索中";
+    $("v-path").textContent = (st.path || []).length;
+    $("v-us").textContent = st.us > 0 ? st.us.toFixed(0) + " cm" : "-";
+    $("v-cmd").textContent = st.cmd || "-";
+    $("v-camh").textContent = st.camh.toFixed(1) + " cm";
+    $("v-alpha").textContent = st.alpha.toFixed(1) + "°";
+    const box = $("objs");
+    if (st.objs && st.objs.length) {
+      box.innerHTML = st.objs.slice(0, 12).map(o =>
+        `<div>${o.cls} ${o.conf} · ${o.d_cm.toFixed(0)}cm · 宽${o.w_cm.toFixed(0)}cm</div>`
+      ).join("");
+    } else {
+      box.innerHTML = "<div>暂无</div>";
+    }
+  } catch (e) {
+    $("v-cmd").textContent = "无连接";
+  }
+  setTimeout(poll, 200);
+}
+poll();
+
+$("btn-cam").onclick = () => {
+  const im = $("cam");
+  if (im.style.display === "none") {
+    im.src = CAR + ":81/stream";
+    im.style.display = "block";
+    $("btn-cam").textContent = "隐藏摄像头";
+  } else {
+    im.removeAttribute("src");
+    im.style.display = "none";
+    $("btn-cam").textContent = "显示摄像头";
+  }
+};
+</script>
+</body>
+</html>

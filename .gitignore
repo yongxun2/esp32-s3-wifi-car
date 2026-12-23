@@ -3,3 +3,10 @@ __pycache__/
 build*/
 logs/
 yolov8n.pt
+yolo11n.pt
+shots/
+snap_now*.jpg
+live.jpg
+live.json
+run_last.txt
+.trae-html-share-packages/

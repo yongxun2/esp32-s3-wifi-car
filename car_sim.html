@@ -1,0 +1,533 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>ESP32-S3 小车 · 寻人避障仿真</title>
+<style>
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #0d1117; color: #c9d1d9;
+    font-family: "Cascadia Mono", Consolas, "Microsoft YaHei", monospace;
+    font-size: 13px; overflow: hidden;
+  }
+  #app { display: flex; height: 100vh; }
+  #left { flex: 1; display: flex; align-items: center; justify-content: center; padding: 8px; }
+  #map { background: #0a0e14; border: 1px solid #21262d; border-radius: 6px; cursor: crosshair; }
+  #right { width: 330px; border-left: 1px solid #21262d; padding: 10px; overflow-y: auto; }
+  h1 { font-size: 13px; margin: 0 0 8px; color: #58a6ff; font-weight: 600; letter-spacing: .5px; }
+  .card { background: #0f141b; border: 1px solid #21262d; border-radius: 6px; padding: 8px; margin-bottom: 8px; }
+  .card h2 { font-size: 11px; margin: 0 0 6px; color: #8b949e; font-weight: 500; letter-spacing: .5px; }
+  #pov { width: 100%; height: auto; display: block; background: #000; border-radius: 4px; }
+  .kv { display: flex; justify-content: space-between; padding: 2px 0; }
+  .kv b { color: #e6edf3; font-weight: 500; }
+  .state { font-size: 17px; font-weight: 700; letter-spacing: 1px; }
+  .s-SEARCH { color: #d29922; } .s-ALIGN { color: #58a6ff; }
+  .s-APPROACH { color: #3fb950; } .s-ARRIVE { color: #a371f7; }
+  .s-ESCAPE { color: #f85149; }
+  button {
+    background: #21262d; color: #c9d1d9; border: 1px solid #30363d;
+    border-radius: 4px; padding: 5px 10px; cursor: pointer; font-family: inherit; font-size: 12px;
+  }
+  button:hover { background: #30363d; }
+  button.on { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  .row { display: flex; gap: 6px; margin-bottom: 6px; flex-wrap: wrap; }
+  label.sl { display: flex; justify-content: space-between; align-items: center; margin: 5px 0 2px; color: #8b949e; }
+  input[type=range] { width: 100%; accent-color: #1f6feb; }
+  #log { height: 130px; overflow-y: auto; font-size: 11px; line-height: 1.55; }
+  #log div { color: #8b949e; }
+  .hl { color: #58a6ff; }
+  .hint { color: #6e7681; font-size: 11px; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="left"><canvas id="map" width="720" height="720"></canvas></div>
+  <div id="right">
+    <h1>寻人避障仿真 / car_sim</h1>
+
+    <div class="card">
+      <h2>第一视角（模拟摄像头 116°）</h2>
+      <canvas id="pov" width="300" height="225"></canvas>
+    </div>
+
+    <div class="card">
+      <h2>状态</h2>
+      <div class="kv"><span>状态机</span><b id="v-state" class="state s-SEARCH">SEARCH</b></div>
+      <div class="kv"><span>指令</span><b id="v-cmd">stop</b></div>
+      <div class="kv"><span>视觉距离</span><b id="v-dist">-</b></div>
+      <div class="kv"><span>框偏差</span><b id="v-err">-</b></div>
+      <div class="kv"><span>超声</span><b id="v-us">-</b></div>
+      <div class="kv"><span>航向</span><b id="v-th">-</b></div>
+      <div class="kv"><span>运行</span><b id="v-time">0.0s</b></div>
+    </div>
+
+    <div class="card">
+      <h2>控制</h2>
+      <div class="row">
+        <button id="btn-run" class="on">开始</button>
+        <button id="btn-reset">重置</button>
+        <button id="btn-view" class="on">视野</button>
+        <button id="btn-trail" class="on">轨迹</button>
+      </div>
+      <div class="hint">地图上按住鼠标拖动"人"，可改变他的位置。</div>
+    </div>
+
+    <div class="card">
+      <h2>参数（复现真实约束）</h2>
+      <label class="sl"><span>停车目标距离</span><b id="lb-target">75cm</b></label>
+      <input type="range" id="sl-target" min="45" max="120" step="5" value="75">
+      <label class="sl"><span>决策帧率</span><b id="lb-fps">10fps</b></label>
+      <input type="range" id="sl-fps" min="2" max="15" step="1" value="10">
+      <label class="sl"><span>转向角速度</span><b id="lb-omega">48°/s</b></label>
+      <input type="range" id="sl-omega" min="17" max="48" step="1" value="48">
+      <label class="sl"><span>转向打滑漂移</span><b id="lb-slip">12%</b></label>
+      <input type="range" id="sl-slip" min="0" max="35" step="1" value="12">
+    </div>
+
+    <div class="card">
+      <h2>日志</h2>
+      <div id="log"></div>
+    </div>
+  </div>
+</div>
+
+<script src="sim_core.js"></script>
+<script>
+"use strict";
+// 整段包进 IIFE：sim_core.js 已在全局作用域用 const 声明了 ROOM/HFOV/PERSON_R 等，
+// 同名的顶层 const 会互相覆盖（Identifier already declared），包起来就互不干扰
+(() => {
+
+// ============ 常量 ============
+const CANVAS = 720, HALF = CANVAS / 2;
+const SCALE = 1.7;                 // px per cm，覆盖 ±212cm
+const CAR_L = 22, CAR_W = 16;      // 车身尺寸 cm
+const PERSON_H_CM = 170;
+const NEAR_CM = 75;                // 停车距离默认值
+const US_CONE = 7.5 * Math.PI / 180;   // 只用来画超声锥（sim_core 里已有 US_HALF，别重名）
+
+// 传感器/决策/物理全部来自 sim_core.js，页面只负责画。
+// 原来这里抄了一整份，node 测试和页面各改各的，仿真跑通了页面还是旧行为
+const ROOM = SimCore.ROOM;
+const HFOV = SimCore.HFOV;
+const PERSON_R = SimCore.PERSON_R;
+
+// ============ 可调参数 ============
+const cfg = {
+  target: NEAR_CM,
+  fps: 10,
+  omegaNom: 48,     // deg/s
+  slipPct: 12,      // 转速漂移百分比
+  running: true,
+  showView: true,
+  showTrail: true
+};
+
+// ============ 世界 ============
+let sim, world, brain, sensorCache, simT = 0, lastFrameMs = performance.now();
+let lastState = null;
+
+function buildWorld() {
+  sim = SimCore.makeSim({
+    car: { x: -100, y: -110, th: 0 },
+    person: { x: 90, y: 90 },
+    obstacles: [
+      { type: "rect", x: 40, y: -110, w: 44, h: 44, color: "#8b6914" },
+      { type: "rect", x: -70, y: 70, w: 50, h: 40, color: "#8b6914" },
+      { type: "rect", x: -130, y: 130, w: 110, h: 55, color: "#4a5568" },
+      { type: "circle", x: 10, y: -160, r: 9, color: "#2b6cb0" }
+    ],
+    cfg: { target: cfg.target, fps: cfg.fps, omegaNom: cfg.omegaNom, slipPct: cfg.slipPct },
+    seed: 2026
+  });
+  world = { car: sim.car, person: sim.person, obstacles: sim.obstacles, trail: [], log: [] };
+  brain = sim.brain;
+  sensorCache = { us: -1, det: null, vob: -1 };
+  simT = 0;
+  lastState = null;
+}
+buildWorld();
+
+// ============ 日志 ============
+function pushLog(s) {
+  world.log.push(s);
+  if (world.log.length > 60) world.log.shift();
+  const el = document.getElementById("log");
+  el.innerHTML = world.log.slice(-14).map(x => `<div>${x}</div>`).join("");
+  el.scrollTop = el.scrollHeight;
+}
+
+// ============ 渲染：俯视图 ============
+const mapCv = document.getElementById("map");
+const mctx = mapCv.getContext("2d");
+
+function sx(x) { return HALF + x * SCALE; }
+function sy(y) { return HALF - y * SCALE; }
+
+function drawMap() {
+  const g = mctx;
+  g.fillStyle = "#0a0e14";
+  g.fillRect(0, 0, CANVAS, CANVAS);
+
+  // 地砖 50cm
+  g.strokeStyle = "#161d26";
+  g.lineWidth = 1;
+  for (let v = -ROOM; v <= ROOM; v += 50) {
+    g.beginPath(); g.moveTo(sx(v), sy(-ROOM)); g.lineTo(sx(v), sy(ROOM)); g.stroke();
+    g.beginPath(); g.moveTo(sx(-ROOM), sy(v)); g.lineTo(sx(ROOM), sy(v)); g.stroke();
+  }
+
+  // 墙
+  g.strokeStyle = "#30363d";
+  g.lineWidth = 3;
+  g.strokeRect(sx(-ROOM), sy(ROOM), ROOM * 2 * SCALE, ROOM * 2 * SCALE);
+
+  // 轨迹
+  if (cfg.showTrail && world.trail.length > 1) {
+    g.strokeStyle = "rgba(88,166,255,0.35)";
+    g.lineWidth = 1.5;
+    g.beginPath();
+    world.trail.forEach((p, i) => {
+      if (i === 0) g.moveTo(sx(p.x), sy(p.y));
+      else g.lineTo(sx(p.x), sy(p.y));
+    });
+    g.stroke();
+  }
+
+  // 障碍
+  for (const o of world.obstacles) {
+    g.fillStyle = o.color;
+    if (o.type === "rect") {
+      g.fillRect(sx(o.x - o.w / 2), sy(o.y + o.h / 2), o.w * SCALE, o.h * SCALE);
+      g.strokeStyle = "#000"; g.lineWidth = 1;
+      g.strokeRect(sx(o.x - o.w / 2), sy(o.y + o.h / 2), o.w * SCALE, o.h * SCALE);
+    } else {
+      g.beginPath();
+      g.arc(sx(o.x), sy(o.y), o.r * SCALE, 0, Math.PI * 2);
+      g.fill();
+    }
+  }
+
+  // 人
+  const px = sx(world.person.x), py = sy(world.person.y);
+  g.fillStyle = "rgba(63,185,80,0.85)";
+  g.beginPath(); g.arc(px, py, PERSON_R * SCALE, 0, Math.PI * 2); g.fill();
+  g.strokeStyle = "#3fb950"; g.lineWidth = 2;
+  g.beginPath(); g.arc(px, py, PERSON_R * SCALE, 0, Math.PI * 2); g.stroke();
+  g.fillStyle = "#0d1117"; g.font = "bold 11px monospace"; g.textAlign = "center";
+  g.fillText("人", px, py + 4);
+
+  // 视野扇形
+  if (cfg.showView) {
+    g.beginPath();
+    g.moveTo(sx(world.car.x), sy(world.car.y));
+    const R = 420;
+    for (let a = -HFOV / 2; a <= HFOV / 2; a += 0.05) {
+      const ang = world.car.th + a;
+      g.lineTo(sx(world.car.x + Math.cos(ang) * R), sy(world.car.y + Math.sin(ang) * R));
+    }
+    g.closePath();
+    g.fillStyle = "rgba(88,166,255,0.07)";
+    g.fill();
+    g.strokeStyle = "rgba(88,166,255,0.25)";
+    g.lineWidth = 1;
+    g.stroke();
+  }
+
+  // 超声波束
+  if (sensorCache.us > 0) {
+    const ox = world.car.x + Math.cos(world.car.th) * 11;
+    const oy = world.car.y + Math.sin(world.car.th) * 11;
+    for (let k = -2; k <= 2; k++) {
+      const a = world.car.th + k * (US_CONE / 2);
+      const ex = ox + Math.cos(a) * sensorCache.us;
+      const ey = oy + Math.sin(a) * sensorCache.us;
+      g.strokeStyle = k === 0 ? "rgba(255,166,0,0.75)" : "rgba(255,166,0,0.22)";
+      g.lineWidth = k === 0 ? 1.6 : 1;
+      g.beginPath(); g.moveTo(sx(ox), sy(oy)); g.lineTo(sx(ex), sy(ey)); g.stroke();
+    }
+    // 命中点
+    g.fillStyle = "#ffa600";
+    g.beginPath();
+    g.arc(sx(ox + Math.cos(world.car.th) * sensorCache.us),
+          sy(oy + Math.sin(world.car.th) * sensorCache.us), 3, 0, Math.PI * 2);
+    g.fill();
+  }
+
+  // 车
+  drawCar(g);
+
+  // 比例尺
+  g.fillStyle = "#6e7681"; g.font = "11px monospace"; g.textAlign = "left";
+  g.fillText("50cm", 12, CANVAS - 14);
+  g.strokeStyle = "#6e7681"; g.lineWidth = 2;
+  g.beginPath();
+  g.moveTo(12, CANVAS - 24); g.lineTo(12 + 50 * SCALE, CANVAS - 24); g.stroke();
+}
+
+function drawCar(g) {
+  const c = world.car;
+  g.save();
+  g.translate(sx(c.x), sy(c.y));
+  g.rotate(-c.th);
+  // 车身
+  g.fillStyle = "#1f6feb";
+  g.fillRect(-CAR_L / 2 * SCALE, -CAR_W / 2 * SCALE, CAR_L * SCALE, CAR_W * SCALE);
+  g.strokeStyle = "#58a6ff"; g.lineWidth = 1.5;
+  g.strokeRect(-CAR_L / 2 * SCALE, -CAR_W / 2 * SCALE, CAR_L * SCALE, CAR_W * SCALE);
+  // 车头指示
+  g.fillStyle = "#e6edf3";
+  g.beginPath();
+  g.moveTo(CAR_L / 2 * SCALE, 0);
+  g.lineTo(CAR_L / 2 * SCALE - 7, -5);
+  g.lineTo(CAR_L / 2 * SCALE - 7, 5);
+  g.closePath(); g.fill();
+  // 轮子
+  g.fillStyle = "#484f58";
+  const wl = -CAR_L / 2 * SCALE + 4, wr = CAR_L / 2 * SCALE - 4;
+  const hy = CAR_W / 2 * SCALE + 2;
+  g.fillRect(wl, -hy - 2, 7, 4);
+  g.fillRect(wl, hy - 2, 7, 4);
+  g.fillRect(wr, -hy - 2, 7, 4);
+  g.fillRect(wr, hy - 2, 7, 4);
+  g.restore();
+}
+
+// ============ 渲染：第一视角 ============
+const povCv = document.getElementById("pov");
+const pctx = povCv.getContext("2d");
+const POV_W = 300, POV_H = 225;
+const FOCAL = 40;
+const HORIZON = POV_H * 0.42;
+const CAM_H = 24;   // 摄像头离地高度 cm
+
+function drawPOV() {
+  const g = pctx;
+  // 天 / 地
+  const sky = g.createLinearGradient(0, 0, 0, HORIZON);
+  sky.addColorStop(0, "#1a2432"); sky.addColorStop(1, "#2d3f55");
+  g.fillStyle = sky; g.fillRect(0, 0, POV_W, HORIZON);
+  const gnd = g.createLinearGradient(0, HORIZON, 0, POV_H);
+  gnd.addColorStop(0, "#2a2f26"); gnd.addColorStop(1, "#4a4f42");
+  g.fillStyle = gnd; g.fillRect(0, HORIZON, POV_W, POV_H - HORIZON);
+
+  // 地砖透视线
+  g.strokeStyle = "rgba(255,255,255,0.06)";
+  g.lineWidth = 1;
+  for (let d = 40; d < 500; d += 50) {
+    const y = HORIZON + FOCAL * CAM_H / d;
+    if (y < POV_H) {
+      g.beginPath(); g.moveTo(0, y); g.lineTo(POV_W, y); g.stroke();
+    }
+  }
+
+  const c = world.car;
+  // 物体投影（按距离从远到近，远的先画）
+  const items = [];
+  for (const o of world.obstacles) items.push({ kind: "obs", o });
+  items.push({ kind: "person" });
+  items.sort((a, b) => {
+    const da = a.kind === "person" ? dist(c, world.person) : dist(c, a.o);
+    const db = b.kind === "person" ? dist(c, world.person) : dist(c, b.o);
+    return db - da;
+  });
+
+  for (const it of items) {
+    const tx = it.kind === "person" ? world.person.x : it.o.x;
+    const ty = it.kind === "person" ? world.person.y : it.o.y;
+    const pr = project(tx, ty);
+    if (!pr) continue;
+
+    const footY = HORIZON + FOCAL * CAM_H / Math.max(pr.d, 8);
+    if (it.kind === "person") {
+      const hPx = FOCAL * PERSON_H_CM / Math.max(pr.d, 8);
+      const wPx = FOCAL * (PERSON_R * 2) / Math.max(pr.d, 8);
+      // 身体
+      g.fillStyle = "#c9a227";
+      g.fillRect(pr.x - wPx / 2, footY - hPx, wPx, hPx);
+      // 头
+      g.fillStyle = "#e0c088";
+      g.beginPath();
+      g.arc(pr.x, footY - hPx - wPx * 0.22, wPx * 0.28, 0, Math.PI * 2);
+      g.fill();
+      // 检测框（本帧是否检出）
+      if (sensorCache.det) {
+        g.strokeStyle = "#3fb950"; g.lineWidth = 2;
+        g.strokeRect(pr.x - wPx / 2 - 3, footY - hPx - wPx * 0.55,
+                     wPx + 6, hPx + wPx * 0.55 + 3);
+        g.fillStyle = "#3fb950"; g.font = "bold 10px monospace"; g.textAlign = "left";
+        g.fillText("person", pr.x - wPx / 2 - 3, footY - hPx - wPx * 0.55 - 5);
+      }
+    } else {
+      const o = it.o;
+      const sizeCm = o.type === "rect" ? Math.max(o.w, o.h) : o.r * 2;
+      const hPx = FOCAL * (o.type === "rect" ? 40 : o.r * 2) / Math.max(pr.d, 8);
+      const wPx = FOCAL * sizeCm / Math.max(pr.d, 8);
+      g.fillStyle = o.color;
+      g.fillRect(pr.x - wPx / 2, footY - hPx, wPx, hPx);
+      g.strokeStyle = "rgba(0,0,0,0.5)"; g.lineWidth = 1;
+      g.strokeRect(pr.x - wPx / 2, footY - hPx, wPx, hPx);
+    }
+  }
+
+  // 准星 + 中线
+  g.strokeStyle = "rgba(255,255,255,0.18)";
+  g.beginPath(); g.moveTo(POV_W / 2, 0); g.lineTo(POV_W / 2, POV_H); g.stroke();
+  // 中线 ±6% 容差带
+  g.fillStyle = "rgba(63,185,80,0.10)";
+  g.fillRect(POV_W / 2 - POV_W * 0.06, 0, POV_W * 0.12, POV_H);
+
+  // 叠加信息
+  g.fillStyle = "rgba(0,0,0,0.55)";
+  g.fillRect(0, 0, POV_W, 26);
+  g.fillStyle = "#e6edf3"; g.font = "bold 11px monospace"; g.textAlign = "left";
+  const st = brain.state;
+  const color = st === "APPROACH" ? "#3fb950" : st === "ARRIVE" ? "#a371f7"
+              : st === "ESCAPE" ? "#f85149" : st === "ALIGN" ? "#58a6ff" : "#d29922";
+  g.fillStyle = color;
+  g.fillText(st, 8, 17);
+  g.fillStyle = "#8b949e";
+  g.fillText(`cmd=${world.car.cmd}`, 100, 17);
+  if (sensorCache.det) {
+    g.fillStyle = "#3fb950";
+    g.fillText(`${sensorCache.det.dist.toFixed(0)}cm`, 210, 17);
+  } else {
+    g.fillStyle = "#f85149";
+    g.fillText("无检出", 210, 17);
+  }
+}
+
+function dist(a, b) { return Math.hypot(a.x - b.x, a.y - b.y); }
+
+function project(tx, ty) {
+  const c = world.car;
+  const dx = tx - c.x, dy = ty - c.y;
+  const d = Math.hypot(dx, dy);
+  let ang = Math.atan2(dy, dx) - c.th;
+  while (ang > Math.PI) ang -= 2 * Math.PI;
+  while (ang < -Math.PI) ang += 2 * Math.PI;
+  if (Math.abs(ang) > HFOV / 2 + 0.05 || d < 12) return null;
+  const x = POV_W / 2 + (ang / (HFOV / 2)) * (POV_W / 2);
+  return { x, d };
+}
+
+// ============ 主循环 ============
+function tick() {
+  const nowMs = performance.now();
+  let dt = (nowMs - lastFrameMs) / 1000;
+  lastFrameMs = nowMs;
+  if (dt > 0.1) dt = 0.1;
+
+  if (cfg.running) {
+    sim.cfg.target = cfg.target;
+    sim.cfg.fps = cfg.fps;
+    sim.cfg.omegaNom = cfg.omegaNom;
+    sim.cfg.slipPct = cfg.slipPct;
+    sim.result = null;          // 页面只看行为，不被 120 秒超时判定冻住
+    SimCore.advance(sim, dt);
+    simT = sim.t;
+    sensorCache = sim.sensor;
+
+    if (brain.state !== lastState) {
+      const p = sensorCache;
+      pushLog(simT.toFixed(1) + "s  " + (lastState || "-") + " -> " + brain.state
+        + "   err=" + (p.det ? p.det.err.toFixed(0) : "0") + "px"
+        + "  d=" + (p.det ? p.det.dist.toFixed(0) : "999") + "cm"
+        + "  us=" + (p.us > 0 ? p.us.toFixed(0) : "-") + "cm"
+        + "  -> " + world.car.cmd);
+      lastState = brain.state;
+    }
+
+    const last = world.trail[world.trail.length - 1];
+    if (!last || Math.hypot(last.x - world.car.x, last.y - world.car.y) > 2) {
+      world.trail.push({ x: world.car.x, y: world.car.y });
+      if (world.trail.length > 900) world.trail.shift();
+    }
+  }
+
+  drawMap();
+  drawPOV();
+  updatePanel();
+  requestAnimationFrame(tick);
+}
+
+function updatePanel() {
+  const el = id => document.getElementById(id);
+  const st = brain.state;
+  const stEl = el("v-state");
+  stEl.textContent = st;
+  stEl.className = "state s-" + st;
+  el("v-cmd").textContent = world.car.cmd;
+  el("v-dist").textContent = sensorCache.det ? sensorCache.det.dist.toFixed(0) + "cm" : "999（丢框）";
+  el("v-err").textContent = sensorCache.det ? sensorCache.det.err.toFixed(0) + "px" : "-";
+  el("v-us").textContent = sensorCache.us > 0 ? sensorCache.us.toFixed(1) + "cm" : "-";
+  let deg = world.car.th * 180 / Math.PI;
+  deg = ((deg % 360) + 540) % 360 - 180;
+  el("v-th").textContent = deg.toFixed(0) + "°";
+  el("v-time").textContent = simT.toFixed(1) + "s";
+}
+
+// ============ 交互 ============
+let dragging = false;
+mapCv.addEventListener("mousedown", e => {
+  const r = mapCv.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * (CANVAS / r.width);
+  const my = (e.clientY - r.top) * (CANVAS / r.height);
+  const wx = (mx - HALF) / SCALE, wy = (HALF - my) / SCALE;
+  if (Math.hypot(wx - world.person.x, wy - world.person.y) < PERSON_R + 20) dragging = true;
+});
+mapCv.addEventListener("mousemove", e => {
+  if (!dragging) return;
+  const r = mapCv.getBoundingClientRect();
+  const mx = (e.clientX - r.left) * (CANVAS / r.width);
+  const my = (e.clientY - r.top) * (CANVAS / r.height);
+  let wx = (mx - HALF) / SCALE, wy = (HALF - my) / SCALE;
+  wx = Math.max(-ROOM + 30, Math.min(ROOM - 30, wx));
+  wy = Math.max(-ROOM + 30, Math.min(ROOM - 30, wy));
+  if (!SimCore.collide(sim, wx, wy)) { world.person.x = wx; world.person.y = wy; }
+});
+window.addEventListener("mouseup", () => dragging = false);
+
+document.getElementById("btn-run").onclick = e => {
+  cfg.running = !cfg.running;
+  e.target.textContent = cfg.running ? "开始" : "已暂停";
+  e.target.classList.toggle("on", cfg.running);
+};
+document.getElementById("btn-reset").onclick = () => {
+  buildWorld();
+  document.getElementById("log").innerHTML = "";
+};
+document.getElementById("btn-view").onclick = e => {
+  cfg.showView = !cfg.showView;
+  e.target.classList.toggle("on", cfg.showView);
+};
+document.getElementById("btn-trail").onclick = e => {
+  cfg.showTrail = !cfg.showTrail;
+  e.target.classList.toggle("on", cfg.showTrail);
+};
+
+document.getElementById("sl-target").oninput = e => {
+  cfg.target = +e.target.value;
+  document.getElementById("lb-target").textContent = cfg.target + "cm";
+};
+document.getElementById("sl-fps").oninput = e => {
+  cfg.fps = +e.target.value;
+  document.getElementById("lb-fps").textContent = cfg.fps + "fps";
+};
+document.getElementById("sl-omega").oninput = e => {
+  cfg.omegaNom = +e.target.value;
+  document.getElementById("lb-omega").textContent = cfg.omegaNom + "°/s";
+};
+document.getElementById("sl-slip").oninput = e => {
+  cfg.slipPct = +e.target.value;
+  document.getElementById("lb-slip").textContent = cfg.slipPct + "%";
+};
+
+// 启动
+pushLog("0.0s  仿真启动：车(-100,-110) 人(90,90) 目标 " + cfg.target + "cm");
+requestAnimationFrame(tick);
+
+})();
+</script>
+</body>
+</html>

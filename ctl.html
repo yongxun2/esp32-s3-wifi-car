@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>ESP32-S3 小车 · 操控与监控</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0; background: #0d1117; color: #c9d1d9; overflow: hidden;
+    font-family: "Microsoft YaHei", "Cascadia Mono", Consolas, monospace;
+    user-select: none;
+  }
+  #app { display: flex; height: 100vh; }
+  #view { flex: 1; position: relative; background: #000; display: flex; align-items: center; justify-content: center; }
+  #stream { max-width: 100%; max-height: 100%; display: block; }
+  #hint {
+    position: absolute; inset: 0; display: flex; flex-direction: column;
+    align-items: center; justify-content: center; gap: 10px; text-align: center;
+    color: #6e7681; font-size: 14px; line-height: 1.9; pointer-events: none;
+  }
+  #hint b { color: #58a6ff; font-size: 18px; }
+  #bar {
+    position: absolute; left: 0; right: 0; top: 0; display: flex; gap: 14px;
+    padding: 8px 12px; font-size: 12px; background: linear-gradient(#000c, #0000);
+  }
+  #bar span b { color: #e6edf3; }
+  .ok { color: #3fb950; } .bad { color: #f85149; }
+  #right { width: 300px; border-left: 1px solid #21262d; padding: 10px; overflow-y: auto; }
+  h1 { font-size: 13px; margin: 0 0 8px; color: #58a6ff; font-weight: 600; }
+  .card { background: #0f141b; border: 1px solid #21262d; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+  .card h2 { font-size: 11px; margin: 0 0 8px; color: #8b949e; font-weight: 500; }
+  .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; }
+  button {
+    background: #21262d; color: #c9d1d9; border: 1px solid #30363d; border-radius: 6px;
+    padding: 14px 0; cursor: pointer; font-family: inherit; font-size: 15px; font-weight: 600;
+    transition: background .08s;
+  }
+  button:hover { background: #30363d; }
+  button:active, button.on { background: #1f6feb; border-color: #1f6feb; color: #fff; }
+  button.stop { background: #7d2020; border-color: #a03333; color: #ffd7d7; }
+  button.stop:active { background: #b02a2a; }
+  .col2 { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+  label.sl { display: flex; justify-content: space-between; font-size: 12px; color: #8b949e; margin-bottom: 4px; }
+  input[type=range] { width: 100%; accent-color: #1f6feb; }
+  #log { height: 96px; overflow-y: auto; font-size: 11px; line-height: 1.7; color: #6e7681; }
+  #log b { color: #58a6ff; font-weight: 400; }
+  .note { color: #6e7681; font-size: 11px; line-height: 1.7; }
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="view">
+    <img id="stream" alt="">
+    <div id="hint">
+      <b>监控画面</b>
+      <div>连上热点 ESP32-S3-CAR 后自动出图<br>没画面就点右边「重连画面」</div>
+    </div>
+    <div id="bar">
+      <span>链路 <b id="v-link">未连接</b></span>
+      <span>指令 <b id="v-cmd">stop</b></span>
+    </div>
+  </div>
+
+  <div id="right">
+    <h1>小车操控台</h1>
+
+    <div class="card">
+      <h2>移动（也可用 W A S D / 方向键）</h2>
+      <div class="pad">
+        <span></span>
+        <button data-h="forward">▲<br><small>前进</small></button>
+        <span></span>
+        <button data-h="left">◀<br><small>左转</small></button>
+        <button class="stop" id="btn-stop">停<br><small>空格</small></button>
+        <button data-h="right">▶<br><small>右转</small></button>
+        <span></span>
+        <button data-h="backward">▼<br><small>后退</small></button>
+        <span></span>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>云台</h2>
+      <div class="col2">
+        <button data-h="ytup">升 ▲</button>
+        <button data-h="ytdown">降 ▼</button>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>连接</h2>
+      <div class="col2">
+        <button id="btn-reconnect">重连画面</button>
+        <button id="btn-full">全屏监控</button>
+      </div>
+      <div class="note" style="margin-top:8px">
+        跑寻人程序（seek_person.py）时请关掉本页面，<br>
+        两者会抢车端 :81 视频流。
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>指令日志</h2>
+      <div id="log"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+"use strict";
+// 车端地址：ESP32-S3 开的热点，固定 192.168.4.1
+const CAR    = "http://192.168.4.1";
+const STREAM = CAR + ":81/stream";
+
+const $ = id => document.getElementById(id);
+const stream = $("stream");
+const hint   = $("hint");
+
+let holdCmd = null;          // 当前按住的指令
+let holdTimer = null;        // 心跳重发（看门狗 1s，400ms 重发足够）
+let lastCmd = "stop";
+
+// ===== 指令下发：用 Image() 发 GET，绕开浏览器 CORS（车端没有 CORS 头）=====
+function cmd(path) {
+  const img = new Image();
+  img.src = CAR + "/" + path + "?_=" + Date.now();
+  img.onerror = () => {};
+  img.onload = () => {};
+  lastCmd = path;
+  $("v-cmd").textContent = path;
+  logRow(path);
+}
+
+function logRow(t) {
+  const box = $("log");
+  const d = document.createElement("div");
+  const now = new Date();
+  d.innerHTML = `<b>${now.toTimeString().slice(0, 8)}</b> ${t}`;
+  box.appendChild(d);
+  while (box.childNodes.length > 40) box.removeChild(box.firstChild);
+  box.scrollTop = box.scrollHeight;
+}
+
+// ===== 按住持续走：按下发指令 + 每 400ms 重发，松开立刻停 =====
+function press(name) {
+  release(false);
+  holdCmd = name;
+  cmd(name);
+  holdTimer = setInterval(() => { if (holdCmd) cmd(holdCmd); }, 400);
+}
+
+function release(doStop = true) {
+  if (holdTimer) { clearInterval(holdTimer); holdTimer = null; }
+  holdCmd = null;
+  if (doStop) cmd("stop");
+}
+
+// ===== 按钮绑定（鼠标/触摸都走 pointer）=====
+document.querySelectorAll("[data-h]").forEach(btn => {
+  const name = btn.dataset.h;
+  const down = e => { e.preventDefault(); btn.classList.add("on"); press(name); };
+  const up   = e => { e.preventDefault(); btn.classList.remove("on"); release(); };
+  btn.addEventListener("pointerdown", down);
+  btn.addEventListener("pointerup", up);
+  btn.addEventListener("pointerleave", up);
+  btn.addEventListener("pointercancel", up);
+});
+
+$("btn-stop").addEventListener("click", () => { release(); });
+
+// ===== 键盘 =====
+const KEYMAP = {
+  "w": "forward", "arrowup": "forward",
+  "s": "backward", "arrowdown": "backward",
+  "a": "left", "arrowleft": "left",
+  "d": "right", "arrowright": "right"
+};
+const pressed = new Set();
+
+addEventListener("keydown", e => {
+  const k = e.key.toLowerCase();
+  if (k === " ") { e.preventDefault(); release(); return; }
+  if (k === "r") { reconnect(); return; }
+  const c = KEYMAP[k];
+  if (!c) return;
+  e.preventDefault();
+  if (pressed.has(k)) return;      // 忽略系统重复触发
+  pressed.add(k);
+  press(c);
+});
+
+addEventListener("keyup", e => {
+  const k = e.key.toLowerCase();
+  if (!KEYMAP[k]) return;
+  pressed.delete(k);
+  release();
+});
+
+addEventListener("blur", () => { pressed.clear(); release(); });
+addEventListener("beforeunload", () => { cmd("stop"); });
+
+// ===== 画面：MJPEG 用 <img> 直接拉，浏览器原生支持 =====
+function reconnect() {
+  hint.style.display = "flex";
+  stream.src = STREAM + "?_=" + Date.now();
+  stream.style.display = "";
+}
+stream.addEventListener("load", () => { hint.style.display = "none"; });
+stream.addEventListener("error", () => {
+  hint.style.display = "flex";
+  $("v-link").textContent = "连接失败";
+  $("v-link").className = "bad";
+});
+
+// 画面帧率：MJPEG 浏览器不暴露逐帧事件，用「画面变化」间接估一个心跳
+let frameTick = 0;
+setInterval(() => {
+  if (stream.complete && stream.naturalWidth > 0) {
+    $("v-link").textContent = "已连接";
+    $("v-link").className = "ok";
+  }
+}, 1000);
+
+$("btn-reconnect").addEventListener("click", reconnect);
+$("btn-full").addEventListener("click", () => {
+  const v = $("view");
+  if (!document.fullscreenElement) v.requestFullscreen && v.requestFullscreen();
+  else document.exitFullscreen();
+});
+
+// ===== 初始化 =====
+function init() {
+  // 看门狗 1s：页面崩了/断连，车自己停，不会一直冲
+  cmd("watchdog?ms=1000");
+  setTimeout(() => cmd("stop"), 200);
+  reconnect();
+}
+init();
+</script>
+</body>
+</html>
